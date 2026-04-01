@@ -1,0 +1,28 @@
+{
+  "name": "module-federation-minimal",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "host",
+    "remote",
+    "vueRemote"
+  ],
+  "scripts": {
+    "start:remote": "npm run start --workspace remote",
+    "start:host": "npm run start --workspace host",
+    "start:vue": "npm run start --workspace vueRemote",
+    "build:remote": "npm run build --workspace remote",
+    "build:host": "npm run build --workspace host",
+    "build:vue": "npm run build --workspace vueRemote"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.26.0",
+    "@babel/preset-env": "^7.26.0",
+    "@babel/preset-react": "^7.26.0",
+    "babel-loader": "^10.0.0",
+    "html-webpack-plugin": "^5.6.0",
+    "webpack": "^5.98.0",
+    "webpack-cli": "^6.0.1",
+    "webpack-dev-server": "^5.2.0"
+  }
+}

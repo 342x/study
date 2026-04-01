@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>
+<style>
+    * {
+        margin: 0;
+        padding: 0;
+    }
+
+    #cs {
+        width: 800px;
+        height: 800px;
+        background-color: black;
+    }
+
+    #move {
+        margin-right: 30px;
+    }
+
+    button {
+        cursor: pointer;
+        padding: 15px 25px;
+        background: pink;
+    }
+</style>
+
+<body>
+    <div>
+        <strong>写一个demo。 能把超大图 用稳定的帧率进行平移缩放(cpu版本)</strong>
+        <p style="color: blue;">备注：在视角较远时，移动缩放时有雪花-即实际像素大于采样像素时 会有雪花 随着放大倍数 雪花将消失</p>
+    </div>
+    <br />
+    <div><strong><i>换成GPU版本的话 可以解决移动缩放时噪声(即雪花)问题 以及在分辨率上 将会没有上限 性能也将更好 但是要吧原始图像进行处理 </i></strong>
+        <p>
+            比如显卡1060 只要显存足够. 最大能支持到 2048^3 级别的分辨率（至少需要32g存储以上的显卡） ;
+            4090显卡的话：16384^3 的分辨率
+        </p>
+    </div>
+    <br />
+    <div>图像宽度： 20480。图像高度: 26000</div>
+    <div id="ttt">帧率:</div>
+    <div>
+        <button id="move">平移</button>
+        <button id="scale">缩放</button>
+    </div>
+    <br />
+    <canvas id="cs"></canvas>
+</body>
+
+</html>
+<script type="module">
+    import * as THREE from './three.core.min.js'
+    // window.three = THREE;
+
+    // 思路： 超大图是一个图像坐标系。然后构建一个裁切坐标系。这个裁切坐标系场景里有个裁切面 子对象 通过控制这个裁切面对象的平移缩放 来从图像坐标系里  获取包围盒坐标
+    // 然后通过包围盒坐标 来获取像素。然后在平移和缩放时 把像素放到映射到一个相对小的范围内进行绘制。最后停下来的时候 又绘制原本的全部像素或者高清像素
+
+    // 我们坐标系搭建 使用threejs提供的object3D 裁切面也借用object3d 然后用three里的矩阵来处理平移缩放
+
+
+    //初始时 我们的canvas 吧整张图放到里面 并且预留一些空间。然后后续可以平移 缩放
+
+
+    // 平移缩放时 低清图绘制1k的。停下来的时候 绘制一桢4096高清图 改demo核心是验证性能。一些细节先不管              
+
+
+    // 图像数据结构
+    let imgData_global = {
+        width: 20480, //图像宽 
+        height: 26000, //图像高
+        data: [] //图像rbg数据集合。Uint8ClampedArray类型
+    }
+    // 用随机噪声图来代替图像数据 这个和真实数据没区别。---要用真实图像数据的话。就改imgData_global的宽高和data
+    let buffer = new ArrayBuffer(imgData_global.width * imgData_global.height << 2)
+    const u8 = new Uint8ClampedArray(buffer);
+    for (let i = 0; i < imgData_global.width * imgData_global.height << 2; i += 4) {
+        let a = Math.random() * 255 | 0;
+        u8[i] = 255;
+        u8[i + 1] = 255;
+        u8[i + 2] = 255;
+        u8[i + 3] = a;
+
+    }
+    imgData_global.data = u8;
+    // console.log(imgData_global.data);
+
+    // console.log("噪声图...",imgData_global);
+    // 画布
+    const cs = document.getElementById("cs")
+    cs.width = 800;
+    cs.height = 800;
+    let ctx = cs.getContext("2d")
+    let currentState = "move";
+    let isTransform = true;//是否在进行平移和缩放 如果在进行就要进行 像素映射 如果不进行 就绘制高清
+    let mw = 1024, mh = undefined;
+    //帧率显示dom
+    var fdom = document.getElementById("ttt")
+    // 优化 因为每次申请  pixDataSet: new Uint8ClampedArray(mh * mw * 4) 一个缓冲区要频繁进行垃圾回收 很耗时 我们直接提前声明一个全局的
+    const MAX_W = imgData_global.width, MAX_H = imgData_global.height;
+    const pool = new ArrayBuffer(MAX_W * MAX_H * 4);
+
+    // 平移按钮
+    const btn_move = document.getElementById("move")
+    // 缩放按钮
+    const btn_scale = document.getElementById("scale")
+    btn_move.addEventListener("click", () => {
+        currentState = "move"
+    })
+    btn_scale.addEventListener("click", () => {
+        currentState = "scale"
+    })
+
+
+    // 充当坐标系
+    let centerObj = new THREE.Object3D();
+    // 裁切面
+    let clipPlane = {
+        // 充当面本身
+        mesh: new THREE.Object3D(),
+        //  面的四个点
+        box: [
+            new THREE.Vector3(),
+            new THREE.Vector3(),
+            new THREE.Vector3(),
+            new THREE.Vector3()
+        ],
+        imagePoints: [
+
+        ]
+    }
+    // 吧裁切面加入到 坐标系的根对象里
+    centerObj.add(clipPlane.mesh)
+
+    //更新图像后 要对object3D做一些初始化操作 保证后面的坐标系变化
+    function setImageData() {
+        const { width, height } = imgData_global;
+        centerObj.position.set(width / 2 | 0, height / 2 | 0)
+        // const halfW = width / 2 | 0;
+        // const halfH = height / 2 | 0;
+        // 设置平面的四个点 这四个点 将是核心 获取像素的核心
+        // clipPlane.box = [
+        //     // 顺时针
+        //     new THREE.Vector3(-halfW, halfH,0),
+        //     new THREE.Vector3(halfW, halfH,0),
+        //     new THREE.Vector3(halfW, -halfH,0),
+        //     new THREE.Vector3(-halfW, -halfH,0),
+        // ]
+        //这里还得做一层转换 来计算初始坐标
+        //我们要根据 大图的宽和高 让他刚好缩放进我们的canvas里 保障初始时能够全部预览到
+        // 我们的裁切面要和canva整个画布一致 这样我们移动缩放完。获得裁切面以后 可以直接填充到canvas上
+        let s0 = Math.min(cs.width / width, cs.height / height);
+        //得出canvas 宽高代表的像素宽高
+        let cw = cs.width / s0, ch = cs.height / s0;
+        const halfW = cw / 2, halfH = ch / 2;
+        // console.log("canvas代表的图像宽高...", cw, ch);
+        clipPlane.box = [
+            // 顺时针
+            new THREE.Vector3(-halfW, halfH, 0),
+            new THREE.Vector3(halfW, halfH, 0),
+            new THREE.Vector3(halfW, -halfH, 0),
+            new THREE.Vector3(-halfW, -halfH, 0),
+        ]
+
+
+        centerObj.scale.set(1, -1, 1)
+        centerObj.updateMatrix()
+
+        // 初始渲染
+        render();
+
+
+    }
+
+
+    setImageData()
+    // 执行鼠标操作 获取到变换矩阵 然后吧平面的模型坐标转到像素坐标系里 然后用得到的像素坐标系 来映射到具体像素
+    let isDown = false;
+    let mousePos = { x: 0, y: 0 }
+    let scaleV = 0.2 //缩放值
+    let moveV = 30.0 //平移速率 --实例开发里 不用这个值 要通过坐标转化 让鼠标跟着图像像素点 这样最好的 demo只简单处理
+    document.addEventListener("mousedown", (e) => {
+        // console.log("点击时的鼠标信息...",e);
+
+        isDown = true;
+        mousePos = { x: e.x, y: e.y }
+
+    }, false)
+    document.addEventListener("mousemove", (e) => {
+        if (!isDown) {
+            return;
+        }
+        isTransform = true;
+        // 计算出变化量
+        const sx = e.x - mousePos.x
+        const sy = e.y - mousePos.y
+        // 因为截面和实际的图像是反方向的 所以这里要反向处理
+        if (currentState == "move") {
+            // 平移操作 --如果要跟随鼠标 这里还要做一些转换
+            clipPlane.mesh.position.x -= sx * moveV;
+            clipPlane.mesh.position.y += sy * moveV;
+        } else {
+            //缩放操作 ---最好的优化 是沿着鼠标中心缩放 但是只是demo 不写了
+            const scale = clipPlane.mesh.scale;
+            const fc = sy < 0 ? 0.99 : 1.01;
+            const s = Math.max(0.01, scale.x * fc)
+            clipPlane.mesh.scale.set(s, s, 1)
+        }
+        clipPlane.mesh.updateMatrix()
+        clipPlane.mesh.updateMatrixWorld(true)
+        //低清绘制
+        render();
+
+
+        mousePos = {
+            x: e.x,
+            y: e.y
+        }
+
+
+
+
+    }, false)
+    document.addEventListener("mouseup", () => {
+        isDown = false
+        isTransform = false
+        // 绘制高清
+        render();
+
+    }, false)
+
+    var isRendering = false;
+    var needRender = false;
+    var timer = null;
+    //这是绘制的方法 吧从裁切面上获得的像素 绘制到canvas上
+    function render() {
+        if (isRendering) {
+            needRender = true;
+            return;
+        }
+        isRendering = true;
+        let t1 = Date.now();
+        // 吧裁切面的四个顶点转化到 像素坐标系下面 ---核心 
+        let mat = new THREE.Matrix4();//最终的矩阵
+
+        //基础点 相对于图像坐标系的变换矩阵
+        let mat1 = centerObj.matrix;
+        // 裁切面相对于基础点的变换矩阵
+        let mat2 = clipPlane.mesh.matrix;
+        // 裁切面相对于图像的变换矩阵
+        mat.multiplyMatrices(mat1, mat2)
+
+        // 图像box
+        // console.log(clipPlane.box, mat);
+        //最核心的地方
+        const points_image = clipPlane.box.map((item) => {
+            const v = item.clone().applyMatrix4(mat)
+            return [v.x, v.y];
+        })
+        clipPlane.imagePoints = points_image;
+
+        // 通过得到的图像坐标来得出像素结果
+        let t2 = Date.now();
+        const pixResult = getPixData()
+        let t3 = Date.now();
+        clipPlane.pixResult = pixResult;
+        setPixDataToCanvas();
+        let t4 = Date.now();
+
+
+        isRendering = false;
+        if (needRender) {
+            render()
+        }
+        console.log("花费时间...t2-t1", t2 - t1, "t3-t2", t3 - t2, "t4-t3", t4 - t3, "总时间：", t4 - t1);
+
+
+        fdom.innerText = `帧率:${1000 / (t4 - t1) | 0}`
+    }
+
+    function setPixDataToCanvas() {
+        //把截出来的图像像素值 填充到canvas里 得到结果 要注意一点 往canvas怎么填充 正常来说。图像大小 和canvas一致 这样就可以直接填充了 但是这样的话 在初始化的时候 要重新设置下裁切面四个顶点 保证能刚好填充
+        const pixResult = clipPlane.pixResult;
+        const { width, height, pixDataSet } = pixResult;
+        // console.log("pixDataSet...",pixResult);
+
+        // 先临时弄一个额外 canvas，把 ImageData 放进去
+        const imgData = new ImageData(pixDataSet, width, height);
+        const temp = document.createElement('canvas');
+        temp.width = width;
+        temp.height = height;
+        temp.getContext('2d').putImageData(imgData, 0, 0);
+
+        // 再把它画到主画布  这个过程需要canvas处理比例
+        ctx.clearRect(0, 0, cs.width, cs.height);
+        ctx.drawImage(temp, 0, 0, cs.width, cs.height);
+        temp.width = 1;
+        temp.height = 1;
+
+    }
+
+
+
+    //获取像素结果 这个结果
+    function getPixData() {
+        const { imagePoints } = clipPlane;
+        // console.log("图像box...",imagePoints);
+
+        const { width, height } = imgData_global;
+        if (isTransform) {
+            //低清图
+            mw = 1024;
+            // mh = height * mw / width | 0;
+            //
+
+        } else {
+            //静止的情况下 高清绘制
+            mw = 4096;//在这一下会帧率瞬间降下来
+            // mh = height * mw / width | 0;
+
+        }
+
+        // 对应的实际像素宽高
+        let pixW = Math.abs(imagePoints[1][0] - imagePoints[0][0]) | 0;
+        let pixH = Math.abs(imagePoints[0][1] - imagePoints[3][1]) | 0;
+
+        //这里进一步优化 如果当前视角内没有那么多像素 可以用当前视角的最大像素宽高 在放大到局部时 不用进行差值处理了。就能高清还原
+        mw = Math.min(pixW, mw)
+        mh = height * mw / width | 0;
+        console.log("图像宽高:..", mw, mh);
+
+        const stepX = pixW / mw;
+        const stepY = pixH / mh;
+
+        let sx = imagePoints[0][0];
+        let sy = imagePoints[0][1];
+        let imgResult = {
+            width: mw,
+            height: mh,
+            // pixIndexSet: new Int32Array(new ArrayBuffer(mw * mh * 4 * 2)), //像素下表集合。---> 后期用来查找真正的像素值
+            pixDataSet: new Uint8ClampedArray(pool, 0, mw * mh << 2)
+        }
+        let eq = 0;
+        let maxIndex = imgData_global.width * imgData_global.height
+
+        const maxIx = imgData_global.width - 1;
+        const maxIy = imgData_global.height - 1;
+        for (let i = 0; i < mh; i++) {
+            //每一行回到开头
+            sx = imagePoints[0][0] | 0;
+            const pixy = sy | 0;
+            const ylen = imgData_global.width * pixy;
+            //一行一行处理
+            for (let j = 0; j < mw; j++) {
+                const x = sx | 0
+                const y = pixy;
+                // imgResult.pixIndexSet[eq] = x;
+                // imgResult.pixIndexSet[eq+1] = y;
+
+
+                // 从下标映射到rgb像素点
+                let index = (ylen + x) << 2;
+                let rgba = null;
+
+                const inside = (x >= 0 && x <= maxIx && y >= 0 && y <= maxIy);
+                imgResult.pixDataSet[eq] = inside ? imgData_global.data[index] : 0;
+                imgResult.pixDataSet[eq + 1] = inside ? imgData_global.data[index + 1] : 0;
+                imgResult.pixDataSet[eq + 2] = inside ? imgData_global.data[index + 2] : 0;
+                imgResult.pixDataSet[eq + 3] = inside ? imgData_global.data[index + 3] : 0;
+                eq += 4;
+                //一个一个像素处理
+                sx += stepX;
+            }
+            //进入下一行
+            sy += stepY;
+
+        }
+        return imgResult;
+    }
+
+
+</script>
