@@ -2,7 +2,7 @@ import Styles from "./moreViewPort.module.less";
 import { UseCreateRenderingEngine } from "../../hooks/useCreateRenderingEngine";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import ItemViewPort from "../itemViewPort/itemViewPort";
-import { imageLoader, utilities } from "@cornerstonejs/core";
+import { cache, imageLoader, utilities } from "@cornerstonejs/core";
 
 const dicomUrlModules = import.meta.glob("../../dicom/*.dcm", {
   eager: true,
@@ -22,6 +22,7 @@ const MoreViewPort = () => {
   const urlToImageIdRef = useRef(new Map());
   const urlToVoiRangeRef = useRef(new Map());
   const hasPurgedFileManagerRef = useRef(false);
+  const prevItemCountRef = useRef(1);
 
   const {
     renderingEngineInstance: _renderingEngineInstance,
@@ -35,6 +36,49 @@ const MoreViewPort = () => {
   useEffect(() => {
     viewPortMapRef.current = viewPortMap;
   }, [viewPortMap]);
+
+  useEffect(() => {
+    const prevItemCount = prevItemCountRef.current;
+    prevItemCountRef.current = itemCount;
+
+    if (prevItemCount <= itemCount) return;
+
+    const mapSnapshot = viewPortMapRef.current || {};
+    const stillUsedImageIds = new Set();
+    for (let i = 0; i < itemCount; i += 1) {
+      const viewportId = `itemViewPort_${i}`;
+      const imageId = mapSnapshot[viewportId]?.imageId;
+      if (imageId) stillUsedImageIds.add(imageId);
+    }
+
+    for (let i = itemCount; i < prevItemCount; i += 1) {
+      const viewportId = `itemViewPort_${i}`;
+      const removedImageId = mapSnapshot[viewportId]?.imageId;
+
+      try {
+        _renderingEngineInstance?.disableElement(viewportId);
+      } catch {
+        // ignore
+      }
+
+      if (!removedImageId || stillUsedImageIds.has(removedImageId)) {
+        continue;
+      }
+
+      try {
+        cache.removeImageLoadObject(removedImageId, { force: true });
+      } catch {
+        // ignore
+      }
+
+      for (const [url, imageId] of urlToImageIdRef.current.entries()) {
+        if (imageId === removedImageId) {
+          urlToImageIdRef.current.delete(url);
+          urlToVoiRangeRef.current.delete(url);
+        }
+      }
+    }
+  }, [_renderingEngineInstance, itemCount]);
 
   useEffect(() => {
     let cancelled = false;
